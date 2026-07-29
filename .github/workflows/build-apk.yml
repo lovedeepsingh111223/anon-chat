@@ -1,0 +1,295 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Create Capacitor project
+        run: |
+          mkdir -p anon-app/www
+          cd anon-app
+          npm init -y
+          npm install @capacitor/core @capacitor/cli @capacitor/android
+
+      - name: Write app HTML
+        run: |
+          cat > anon-app/www/index.html << 'HTMLEOF'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Anonymous Voice + Text</title>
+<style>
+body { margin:0; background:#0f1220; color:#e8e8f1; font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Cantarell,Noto Sans,sans-serif;}
+.wrap{max-width:900px;margin:0 auto;padding:24px;}
+.card{background:#151a2f;border:1px solid #273055;border-radius:16px;padding:16px;box-shadow:0 10px 30px rgba(0,0,0,.25);}
+.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap;}
+input,button{border-radius:12px;border:1px solid #33406e;background:#0f1326;color:#e8e8f1;padding:10px 12px;}
+input:focus{outline:2px solid #5868ff;}
+button{cursor:pointer;}
+button.primary{background:#5868ff;border-color:#5868ff;}
+button.danger{background:#b6465f;border-color:#b6465f;}
+.log{height:240px;overflow:auto;background:#0c1022;border:1px solid #273055;border-radius:12px;padding:8px 12px;}
+.pill{font-size:12px;opacity:.85;}
+.chat{display:grid;grid-template-columns:1fr auto;gap:8px;}
+.msg{background:#1b2140;padding:8px 10px;border-radius:10px;margin:6px 0;}
+.me{background:#25307a;}
+.status{font-size:13px;color:#aeb8e6;}
+#audios audio{margin-top:6px;width:100%;border-radius:12px;}
+small.hint{opacity:.6;display:block;margin-top:6px;}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>Anonymous Voice + Text</h1>
+<p class="status" id="status">Idle</p>
+
+<div class="card">
+<div class="row">
+<input id="server" placeholder="Server address, e.g. 192.168.1.2:3000"/>
+</div>
+<small class="hint">Jis PC/laptop par server chal raha hai, uska LAN IP:port yahan daalo (ek baar save hoga).</small>
+<div class="row" style="margin-top:10px;">
+<input id="room" placeholder="Room ID (share this with the other person)"/>
+<button class="primary" id="joinBtn">Join</button>
+<button id="leaveBtn" class="danger" disabled>Leave</button>
+<span class="pill" id="alias"></span>
+</div>
+<div class="row" style="margin-top:10px;">
+<button id="toggleMic" disabled>Mute</button>
+</div>
+</div>
+
+<h3 style="margin-top:24px;">Chat</h3>
+<div class="card">
+<div id="log" class="log"></div>
+<div class="chat" style="margin-top:10px;">
+<input id="text" placeholder="Type a message and press Enter" disabled/>
+<button id="send" disabled>Send</button>
+</div>
+</div>
+
+<h3 style="margin-top:24px;">Audio Streams</h3>
+<div id="audios" class="card"></div>
+</div>
+
+<script>
+const statusEl = document.getElementById('status');
+const serverInput = document.getElementById('server');
+const joinBtn = document.getElementById('joinBtn');
+const leaveBtn = document.getElementById('leaveBtn');
+const roomInput = document.getElementById('room');
+const muteBtn = document.getElementById('toggleMic');
+const chatLog = document.getElementById('log');
+const chatInput = document.getElementById('text');
+const sendBtn = document.getElementById('send');
+const audiosContainer = document.getElementById('audios');
+
+serverInput.value = localStorage.getItem('serverAddr') || '';
+serverInput.addEventListener('change', ()=> localStorage.setItem('serverAddr', serverInput.value.trim()));
+
+let pc, ws, dc, localStream;
+let muted = false;
+
+function log(msg, me=false) {
+  const div=document.createElement('div');
+  div.className='msg'+(me?' me':'');
+  div.textContent=msg;
+  chatLog.appendChild(div);
+  chatLog.scrollTop=chatLog.scrollHeight;
+}
+
+joinBtn.onclick=async()=>{
+  const roomId=roomInput.value.trim();
+  const serverAddr=serverInput.value.trim();
+  if(!serverAddr) return alert("Server address daalo (e.g. 192.168.1.2:3000)");
+  if(!roomId) return alert("Enter Room ID");
+  localStorage.setItem('serverAddr', serverAddr);
+
+  ws=new WebSocket('ws://'+serverAddr);
+
+  ws.onerror=()=>{ statusEl.textContent = "Connection failed - server address check karo"; };
+
+  ws.onmessage=async(ev)=>{
+    const msg=JSON.parse(ev.data);
+    if(msg.type==='joined'){
+      statusEl.textContent='Joined room '+roomId;
+      leaveBtn.disabled=false;
+      joinBtn.disabled=true;
+      muteBtn.disabled=false;
+      chatInput.disabled=false;
+      sendBtn.disabled=false;
+      document.getElementById('alias').textContent='Your ID: '+msg.peerId;
+
+      if(msg.peers>1){
+        const offer=await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        ws.send(JSON.stringify({type:'offer',offer}));
+      }
+    }
+    if(msg.type==='offer'){
+      try{
+        await pc.setRemoteDescription(msg.offer);
+        const answer=await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        ws.send(JSON.stringify({type:'answer',answer}));
+      }catch(e){ console.error('offer handling failed', e); }
+    }
+    if(msg.type==='answer'){
+      try{ await pc.setRemoteDescription(msg.answer); }
+      catch(e){ console.error('answer handling failed', e); }
+    }
+    if(msg.type==='ice'){
+      try{await pc.addIceCandidate(msg.candidate);}catch(e){}
+    }
+  };
+
+  ws.onopen=async()=>{
+    pc=new RTCPeerConnection();
+    dc=pc.createDataChannel("chat");
+    dc.onopen=()=>{ sendBtn.disabled=false; };
+    dc.onmessage=ev=>log(ev.data);
+
+    pc.ondatachannel=ev=>{
+      dc=ev.channel;
+      dc.onopen=()=>{ sendBtn.disabled=false; };
+      dc.onmessage=e=>log(e.data);
+    };
+
+    try{
+      localStream=await navigator.mediaDevices.getUserMedia({audio:true});
+      localStream.getTracks().forEach(track=>pc.addTrack(track,localStream));
+    }catch(e){
+      alert("Mic access nahi mili: "+e.message);
+    }
+
+    pc.ontrack=ev=>{
+      const audio=document.createElement('audio');
+      audio.srcObject=ev.streams[0];
+      audio.autoplay=true;
+      audio.controls=true;
+      audiosContainer.appendChild(audio);
+    };
+
+    pc.onicecandidate=ev=>{
+      if(ev.candidate) ws.send(JSON.stringify({type:'ice',candidate:ev.candidate}));
+    };
+
+    ws.send(JSON.stringify({type:'join',roomId}));
+  };
+};
+
+leaveBtn.onclick=()=>{
+  if(ws) ws.close();
+  if(pc) pc.close();
+  statusEl.textContent="Idle";
+  leaveBtn.disabled=true;
+  joinBtn.disabled=false;
+  muteBtn.disabled=true;
+  chatInput.disabled=true;
+  sendBtn.disabled=true;
+  audiosContainer.innerHTML='';
+};
+
+muteBtn.onclick=()=>{
+  muted=!muted;
+  if(localStream) localStream.getTracks().forEach(t=>t.enabled=!muted);
+  muteBtn.textContent=muted?"Unmute":"Mute";
+};
+
+sendBtn.onclick=()=>{
+  const msg=chatInput.value.trim();
+  if(!msg)return;
+  dc.send(msg);
+  log("Me: "+msg,true);
+  chatInput.value='';
+};
+
+chatInput.addEventListener("keypress",e=>{
+  if(e.key==="Enter") sendBtn.onclick();
+});
+</script>
+</body>
+</html>
+HTMLEOF
+
+      - name: Init Capacitor + add Android platform
+        run: |
+          cd anon-app
+          npx cap init "Anonymous Chat" "com.mychat.anon" --web-dir=www
+          npx cap add android
+          npx cap sync android
+
+      - name: Patch AndroidManifest.xml (mic permission + allow http)
+        run: |
+          cd anon-app
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          sed -i '/<uses-permission android:name="android.permission.INTERNET"/a\    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />' "$MANIFEST"
+          sed -i 's/<application/<application\n        android:usesCleartextTraffic="true"/' "$MANIFEST"
+          cat "$MANIFEST"
+
+      - name: Write MainActivity.java (auto-grant mic to WebView)
+        run: |
+          cat > anon-app/android/app/src/main/java/com/mychat/anon/MainActivity.java << 'JAVAEOF'
+package com.mychat.anon;
+
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.os.Bundle;
+import android.webkit.PermissionRequest;
+import android.webkit.WebChromeClient;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+  @Override
+  public void onCreate(Bundle savedInstanceState) {
+    super.onCreate(savedInstanceState);
+
+    if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+        != PackageManager.PERMISSION_GRANTED) {
+      ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+    }
+
+    this.bridge.getWebView().setWebChromeClient(new WebChromeClient() {
+      @Override
+      public void onPermissionRequest(final PermissionRequest request) {
+        runOnUiThread(() -> request.grant(request.getResources()));
+      }
+    });
+  }
+}
+JAVAEOF
+
+      - name: Build debug APK
+        run: |
+          cd anon-app/android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: anon-chat-apk
+          path: anon-app/android/app/build/outputs/apk/debug/app-debug.apk
